@@ -45,4 +45,4 @@ Endpoints in `browser.go` are written once against the `browser` interface (`pos
 
 ## Env vars
 
-`SHOULDER_CHROME_DIR` (Chrome user data dir), `SHOULDER_STANDALONE_DIR` (standalone Chrome's user data dir), `SHOULDER_CHROME` (Chrome executable), `SHOULDER_DEBUG` (chromedp logging).
+`SHOULDER_CHROME_DIR` (Chrome user data dir), `SHOULDER_STANDALONE_DIR` (standalone Chrome's user data dir), `SHOULDER_DEVTOOLS` (connect to a browser's DevTools at `http://host:port` instead of a local profile, e.g. one in a VM), `SHOULDER_HOST_HEADERS_FILE` (extra request headers for given hosts, e.g. a Cloudflare Access token; format in `headers.go`), `SHOULDER_CHROME` (Chrome executable), `SHOULDER_DEBUG` (chromedp logging).

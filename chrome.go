@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 	"github.com/chromedp/cdproto"
 	cdpbrowser "github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/fetch"
 	"github.com/chromedp/cdproto/input"
 	cdplog "github.com/chromedp/cdproto/log"
 	"github.com/chromedp/cdproto/network"
@@ -112,6 +114,9 @@ func defaultChromeDir() string {
 // Chrome, so the port is checked. (Connecting to the port doesn't make
 // Chrome ask anything; the WebSocket handshake does.)
 func chromeEndpoint(dir string) (string, error) {
+	if r := os.Getenv("SHOULDER_DEVTOOLS"); r != "" {
+		return remoteEndpoint(r)
+	}
 	b, err := os.ReadFile(filepath.Join(dir, "DevToolsActivePort"))
 	if err != nil {
 		return "", err
@@ -148,10 +153,52 @@ func chromeRunning(dir string) bool {
 	return syscall.Kill(pid, 0) == nil || errors.Is(syscall.Kill(pid, 0), syscall.EPERM)
 }
 
+// remoteEndpoint returns the browser WebSocket URL of a Chrome (or Edge)
+// started with --remote-debugging-port, at base (http://host:port), e.g.
+// one in a VM reached through a tunnel: $SHOULDER_DEVTOOLS. The URL's
+// host is base's, since the browser names its own address, which a
+// tunnel changes.
+func remoteEndpoint(base string) (string, error) {
+	u, err := url.Parse(strings.TrimSuffix(base, "/"))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", errors.New("$SHOULDER_DEVTOOLS wants http://host:port")
+	}
+	cl := http.Client{Timeout: 3 * time.Second}
+	resp, err := cl.Get(u.String() + "/json/version")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("/json/version: %s", resp.Status)
+	}
+	var v struct {
+		WS string `json:"webSocketDebuggerUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil || v.WS == "" {
+		return "", errors.New("/json/version has no webSocketDebuggerUrl")
+	}
+	ws, err := url.Parse(v.WS)
+	if err != nil {
+		return "", err
+	}
+	ws.Host = u.Host
+	if u.Scheme == "https" {
+		ws.Scheme = "wss"
+	}
+	return ws.String(), nil
+}
+
 // chromeCheck says whether shoulder can reach the Chrome in dir, and if
 // not, what the person should do. It doesn't connect (connecting is what
 // makes Chrome ask).
 func chromeCheck(dir string) (ok bool, msg string) {
+	if r := os.Getenv("SHOULDER_DEVTOOLS"); r != "" {
+		if _, err := remoteEndpoint(r); err != nil {
+			return false, "Nothing answers at $SHOULDER_DEVTOOLS (" + r + "): " + err.Error()
+		}
+		return true, "shoulder connects to the browser at " + r + "."
+	}
 	if _, err := chromeEndpoint(dir); err == nil {
 		return true, "When you press enter, Chrome asks \"Allow remote debugging?\": click Allow."
 	}
@@ -413,11 +460,12 @@ func (e *waitError) Error() string { return e.msg }
 // ---------------------------------------------------------------------------
 
 type chromeBrowser struct {
-	dir        string      // Chrome's user data dir
-	standalone bool        // a standalone Chrome, not the person's
-	launched   *os.Process // the standalone Chrome, if this share started it
-	root       context.Context
-	shutdown   func() // see connectChrome
+	dir         string      // Chrome's user data dir
+	standalone  bool        // a standalone Chrome, not the person's
+	launched    *os.Process // the standalone Chrome, if this share started it
+	root        context.Context
+	shutdown    func()       // see connectChrome
+	hostHeaders []hostHeader // see headers.go
 
 	// relatedMu serialises pageOf, which tells its attachment from
 	// others only by being the one waiting.
@@ -502,8 +550,12 @@ func connectChrome(ctx context.Context, dir string) (*chromeBrowser, error) {
 		_, msg := chromeCheck(dir)
 		return nil, errors.New(msg)
 	}
+	hostHeaders, err := loadHostHeaders()
+	if err != nil {
+		return nil, err
+	}
 	c := &chromeBrowser{
-		dir: dir, profiles: map[cdp.BrowserContextID]string{},
+		dir: dir, hostHeaders: hostHeaders, profiles: map[cdp.BrowserContextID]string{},
 		targets: map[target.ID]*target.Info{}, attaching: map[target.ID]bool{}, helpers: map[target.ID]bool{},
 		opening: map[target.ID]chan target.ID{}, changed: make(chan struct{}),
 	}
@@ -569,6 +621,9 @@ func (c *chromeBrowser) close() { c.shutdown() }
 func (c *chromeBrowser) label() string {
 	if c.standalone {
 		return "standalone Chrome"
+	}
+	if r := os.Getenv("SHOULDER_DEVTOOLS"); r != "" {
+		return "Chrome at " + r
 	}
 	if name := c.profileName(); name != "" {
 		return "Chrome (" + name + ")"
@@ -899,6 +954,9 @@ func (c *chromeBrowser) attachPage(ctx context.Context, page target.ID, openedBy
 		// keeps of bodies for shoulder.
 		_, err = cdp.Call(ctx, t.t, network.Enable, network.EnableParams{MaxTotalBufferSize: ptrTo[int64](1 << 20), MaxResourceBufferSize: ptrTo[int64](1 << 18)})
 	}
+	if err == nil && len(c.hostHeaders) > 0 {
+		_, err = cdp.Call(ctx, t.t, fetch.Enable, fetch.EnableParams{Patterns: hostHeaderPatterns(c.hostHeaders)})
+	}
 	if err != nil {
 		t.cancel()
 		return nil, fmt.Errorf("couldn't attach to the tab: %w", c.gone(err))
@@ -1074,6 +1132,10 @@ func (c *chromeBrowser) pageEvent(t *chromeTab, ev any) {
 		}
 	}
 	switch ev := ev.(type) {
+	case *fetch.EventRequestPaused:
+		// Only host-header requests are paused (see headers.go). Answer
+		// off the listener goroutine.
+		go c.continuePaused(t, ev)
 	case *runtime.EventConsoleAPICalled:
 		var parts []string
 		for _, a := range ev.Args {
@@ -1628,10 +1690,16 @@ func (c *chromeBrowser) open(ctx context.Context, u string, background bool) (st
 	c.mu.Lock()
 	profile := c.profile
 	c.mu.Unlock()
-	r, err := browserCall(c, ctx, target.CreateTarget, target.CreateTargetParams{URL: u, BrowserContextID: profile, Background: ptrTo(background)})
+	// With host headers, open blank and navigate once attached, so the
+	// first request already carries them.
+	first, later := u, ""
+	if len(c.hostHeaders) > 0 && headersFor(c.hostHeaders, u, nil) != nil {
+		first, later = "about:blank", u
+	}
+	r, err := browserCall(c, ctx, target.CreateTarget, target.CreateTargetParams{URL: first, BrowserContextID: profile, Background: ptrTo(background)})
 	page := r.TargetID
 	if err != nil && contextNotFound(err) {
-		page, err = c.openFrom(ctx, u)
+		page, err = c.openFrom(ctx, first)
 	}
 	if err != nil {
 		return "", err
@@ -1640,7 +1708,22 @@ func (c *chromeBrowser) open(ctx context.Context, u string, background bool) (st
 	if err != nil {
 		return "", err
 	}
+	if later != "" {
+		if err := c.navigate(ctx, t.id, later); err != nil {
+			return t.id, err
+		}
+	}
 	return t.id, nil
+}
+
+// continuePaused lets a paused request go on, with the host headers that
+// apply to it.
+func (c *chromeBrowser) continuePaused(t *chromeTab, ev *fetch.EventRequestPaused) {
+	var hdrs []*fetch.HeaderEntry
+	if ev.Request != nil {
+		hdrs = headersFor(c.hostHeaders, ev.Request.URL, ev.Request.Headers)
+	}
+	cdp.Call(t.ctx, t.t, fetch.ContinueRequest, fetch.ContinueRequestParams{RequestID: ev.RequestID, Headers: hdrs})
 }
 
 // openFrom opens a tab with window.open in a shared tab of the profile.

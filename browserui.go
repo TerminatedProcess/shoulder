@@ -233,6 +233,8 @@ func connectBrowser(cfg *config, c *ctl, ch choice, interactive bool) (bool, err
 		waiting += "\n\nIf macOS asks whether this terminal may control Safari, click OK."
 	case ch.standalone:
 		waiting = "Starting a standalone Chrome…"
+	case os.Getenv("SHOULDER_DEVTOOLS") != "":
+		waiting = "Connecting to the browser at " + os.Getenv("SHOULDER_DEVTOOLS") + "…"
 	default:
 		waiting += "\n\nChrome asks \"Allow remote debugging?\": click " + bold + "Allow" + reset + ".\n(It's Chrome's own question; it asks each time sharing starts.)"
 	}
