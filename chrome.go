@@ -511,6 +511,9 @@ type chromeTab struct {
 	// ones come from the page's Performance API until the next page.
 	recording time.Time
 	newPage   bool
+	// headeredDoc: a document request in this tab went out with the
+	// host headers (see adoptPopup).
+	headeredDoc bool
 }
 
 type consoleEntry struct {
@@ -1029,11 +1032,37 @@ func (c *chromeBrowser) shareNewTab(tab target.ID) {
 	}
 }
 
-// adoptPopup shares a page opened by a shared one.
+// adoptPopup shares a page opened by a shared one. A popup starts
+// loading before shoulder can attach to it, so with host headers its
+// first document can go out without them (and, say, meet Cloudflare's
+// bot check). Once it has loaded, if its page is on a header host but
+// no document of it went through with the headers, it is reloaded once.
 func (c *chromeBrowser) adoptPopup(page target.ID, opener string) {
 	ctx, cancel := context.WithTimeout(c.root, 15*time.Second)
 	defer cancel()
-	c.shareTab(ctx, page, opener)
+	t, err := c.shareTab(ctx, page, opener)
+	if err != nil || t == nil || len(c.hostHeaders) == 0 {
+		return
+	}
+	for {
+		c.mu.Lock()
+		loading, u, done := t.loading, t.url, t.headeredDoc
+		c.mu.Unlock()
+		if done {
+			return
+		}
+		if !loading && u != "" && u != "about:blank" {
+			if headersFor(c.hostHeaders, u, nil) != nil {
+				c.history(ctx, t.id, "reload")
+			}
+			return
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // browserEvent handles what Chrome tells shoulder about its targets, on
@@ -1722,6 +1751,11 @@ func (c *chromeBrowser) continuePaused(t *chromeTab, ev *fetch.EventRequestPause
 	var hdrs []*fetch.HeaderEntry
 	if ev.Request != nil {
 		hdrs = headersFor(c.hostHeaders, ev.Request.URL, ev.Request.Headers)
+	}
+	if hdrs != nil && ev.ResourceType == network.ResourceTypeDocument {
+		c.mu.Lock()
+		t.headeredDoc = true
+		c.mu.Unlock()
 	}
 	cdp.Call(t.ctx, t.t, fetch.ContinueRequest, fetch.ContinueRequestParams{RequestID: ev.RequestID, Headers: hdrs})
 }
