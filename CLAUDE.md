@@ -45,4 +45,4 @@ Endpoints in `browser.go` are written once against the `browser` interface (`pos
 
 ## Env vars
 
-`SHOULDER_CHROME_DIR` (Chrome user data dir), `SHOULDER_CHROME` (Chrome executable), `SHOULDER_DEBUG` (chromedp logging).
+`SHOULDER_CHROME_DIR` (Chrome user data dir), `SHOULDER_STANDALONE_DIR` (standalone Chrome's user data dir), `SHOULDER_CHROME` (Chrome executable), `SHOULDER_DEBUG` (chromedp logging).

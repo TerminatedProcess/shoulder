@@ -73,6 +73,7 @@ func chromeDirs() []string {
 			filepath.Join(base, "Google", "Chrome Dev"),
 			filepath.Join(base, "Google", "Chrome Canary"),
 			filepath.Join(base, "Chromium"),
+			filepath.Join(base, "BraveSoftware", "Brave-Browser"),
 		}
 	}
 	base := filepath.Join(home, ".config")
@@ -81,6 +82,7 @@ func chromeDirs() []string {
 		filepath.Join(base, "google-chrome-beta"),
 		filepath.Join(base, "google-chrome-unstable"),
 		filepath.Join(base, "chromium"),
+		filepath.Join(base, "BraveSoftware", "Brave-Browser"),
 	}
 }
 
@@ -167,8 +169,13 @@ func chromeCheck(dir string) (ok bool, msg string) {
 // --remote-debugging-port, it doesn't ask "Allow remote debugging?".
 // shoulder quits it when sharing stops, unless it was already running.
 
-// standaloneChromeDir is the user data dir of the Chrome shoulder starts.
+// standaloneChromeDir is the user data dir of the Chrome shoulder starts:
+// $SHOULDER_STANDALONE_DIR (e.g. a throwaway dir per session), or one in
+// shoulder's config dir.
 func standaloneChromeDir() (string, error) {
+	if d := os.Getenv("SHOULDER_STANDALONE_DIR"); d != "" {
+		return d, nil
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "", err
